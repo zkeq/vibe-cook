@@ -16,7 +16,7 @@ interface AndroidUpdate { current: string; version?: string; url?: string; size?
 interface AppUpdaterPlugin {
   check(): Promise<AndroidUpdate>;
   download(options: { url: string }): Promise<void>;
-  install(): Promise<{ needsPermission: boolean }>;
+  install(options: { requestPermission: boolean }): Promise<{ needsPermission: boolean }>;
   addListener(event: "downloadProgress", listener: (progress: UpdateProgress) => void): Promise<{ remove(): Promise<void> }>;
 }
 const AppUpdater = registerPlugin<AppUpdaterPlugin>("AppUpdater");
@@ -32,8 +32,8 @@ const errorMessage = (error: unknown) => (error instanceof Error ? error.message
 
 type SetState = (state: UpdateState) => void;
 
-async function installAndroid(version: string, setState: SetState) {
-  const { needsPermission } = await AppUpdater.install();
+async function installAndroid(version: string, setState: SetState, requestPermission = true) {
+  const { needsPermission } = await AppUpdater.install({ requestPermission });
   setState({ status: "ready", version, needsPermission });
 }
 
@@ -71,25 +71,47 @@ async function runUpdate(setState: SetState, onReady: () => void) {
   }
 }
 
-/** 启动时检查新版本，自动下载并安装：桌面端替换应用后重启，安卓下载 APK 后调起系统安装。 */
+const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+
+/** 启动、恢复联网、回到前台时检查；已有下载或安装提示时不重复检查。 */
 export function AppUpdateCard() {
   const [state, setState] = useState<UpdateState>({ status: "idle" });
   const [hidden, setHidden] = useState(false);
-  const started = useRef(false);
+  const checking = useRef(false);
+  const nextCheck = useRef(0);
 
   useEffect(() => {
-    if (started.current) return;
-    started.current = true;
-    // 检查失败（离线等）时静默，不打扰使用
-    void runUpdate(setState, () => setHidden(false)).catch(() => {});
-  }, []);
+    if (state.status !== "idle" || (!isMyGo() && Capacitor.getPlatform() !== "android")) return;
+    const check = async () => {
+      if (checking.current || document.hidden || Date.now() < nextCheck.current) return;
+      checking.current = true;
+      try {
+        await runUpdate(setState, () => setHidden(false));
+        nextCheck.current = Date.now() + CHECK_INTERVAL;
+      } catch {
+        // 离线或服务暂不可用，网络恢复或下次回到前台时可提前重试。
+        nextCheck.current = 0;
+      } finally {
+        checking.current = false;
+      }
+    };
+    void check();
+    const timer = window.setInterval(check, 15 * 60 * 1000);
+    window.addEventListener("online", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("online", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [state.status]);
 
   // 从「安装未知应用」设置页回来后自动继续安装
   useEffect(() => {
     if (state.status !== "ready" || !state.needsPermission) return;
     const version = state.version;
     const handle = App.addListener("appStateChange", ({ isActive }) => {
-      if (isActive) void installAndroid(version, setState).catch(() => {});
+      if (isActive) void installAndroid(version, setState, false).catch(() => {});
     });
     return () => { void handle.then((h) => h.remove()); };
   }, [state]);
@@ -155,7 +177,7 @@ export function AppUpdateCard() {
 
         {state.status === "error" && (
           <button
-            onClick={() => { setState({ status: "idle" }); void runUpdate(setState, () => setHidden(false)).catch(() => {}); }}
+            onClick={() => { nextCheck.current = 0; setState({ status: "idle" }); }}
             className="mt-3 w-full rounded-xl border border-border py-2 text-sm font-bold text-foreground transition-colors hover:bg-neutral-50"
           >
             重试

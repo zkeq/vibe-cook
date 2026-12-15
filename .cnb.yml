@@ -34,3 +34,24 @@ $:
           settings:
             attachments:
               - native/kws/dist/*
+
+# 同时向 GitHub 和 CNB 推送版本标签。等待 GitHub 完成签名和构建后再发布国内下载。
+"v*":
+  tag_push:
+    - docker:
+        image: buildpack-deps:bookworm-curl
+      stages:
+        - name: verify GitHub release assets
+          script: bash native/scripts/mirror-release.sh
+        - name: publish client release
+          type: git:release
+          options:
+            title: Vibe Cook ${CNB_BRANCH}
+            descriptionFromFile: native/RELEASE_NOTES.md
+            overlying: true
+            latest: "true"
+        - name: upload verified packages
+          image: cnbcool/attachments:latest
+          settings:
+            attachments:
+              - native/release/mirror/*

@@ -1,3 +1,5 @@
+import type { VoiceHit } from "./voice-trial";
+
 // 烹饪模式语音指令：sherpa-onnx 关键词识别（WebAssembly），完全在本地运行。
 // 模型首次使用时从 COS 下载并缓存到 Cache Storage，之后离线可用。
 // 构建方式见 native/kws/build.sh。
@@ -302,6 +304,36 @@ function loadScript(src: string) {
   });
 }
 
+// 离线复测直接使用当前客户端的词表和阈值。
+export function keywordConfig() {
+  const keywords = Object.values(KEYWORDS).flat().concat(NON_COMMANDS).join("\n");
+  return {
+    featConfig: { samplingRate: SAMPLE_RATE, featureDim: 80 },
+    modelConfig: {
+      transducer: {
+        encoder: "./encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+        decoder: "./decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+        joiner: "./joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+      },
+      tokens: "./tokens.txt",
+      provider: "cpu",
+      modelType: "",
+      numThreads: 1,
+      debug: 0,
+      modelingUnit: "cjkchar",
+      bpeVocab: "",
+    },
+    // 多保留几条候选读音，并等词尾稳定后再触发，避免截取句中的短口令。
+    maxActivePaths: 24,
+    numTrailingBlanks: 4,
+    keywordsScore: 1.0,
+    keywordsThreshold: 0.20,
+    keywords: "",
+    keywordsBuf: keywords,
+    keywordsBufSize: new TextEncoder().encode(keywords).length,
+  };
+}
+
 function loadSpotter(): Promise<Kws> {
   spotterPromise ??= (async () => {
     const urls = new Map<string, string>();
@@ -321,32 +353,7 @@ function loadSpotter(): Promise<Kws> {
     });
     await loadScript(urls.get("sherpa-onnx-wasm-kws-main.js")!);
     await runtimeReady;
-    const keywords = Object.values(KEYWORDS).flat().concat(NON_COMMANDS).join("\n");
-    return window.createKws!(window.Module!, {
-      featConfig: { samplingRate: SAMPLE_RATE, featureDim: 80 },
-      modelConfig: {
-        transducer: {
-          encoder: "./encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-          decoder: "./decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-          joiner: "./joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-        },
-        tokens: "./tokens.txt",
-        provider: "cpu",
-        modelType: "",
-        numThreads: 1,
-        debug: 0,
-        modelingUnit: "cjkchar",
-        bpeVocab: "",
-      },
-      // 多保留几条候选读音，并等词尾稳定后再触发，避免截取句中的短口令。
-      maxActivePaths: 24,
-      numTrailingBlanks: 4,
-      keywordsScore: 1.0,
-      keywordsThreshold: 0.20,
-      keywords: "",
-      keywordsBuf: keywords,
-      keywordsBufSize: new TextEncoder().encode(keywords).length,
-    });
+    return window.createKws!(window.Module!, keywordConfig());
   })().catch((error) => {
     spotterPromise = null;
     throw error;
@@ -371,12 +378,13 @@ function downsample(input: Float32Array, fromRate: number): Float32Array {
 }
 
 export interface VoiceListenerOptions {
+  onFrame?: (samples: Float32Array, hits: VoiceHit[], speaking: boolean) => void;
   onCommand: (command: VoiceCommand, heard: string) => void;
   // App 自己正在朗读的文字；朗读内容里本来就有的指令词会被忽略，避免被自己的声音触发
   getSpokenText?: () => string;
 }
 
-export async function startVoiceListener({ onCommand, getSpokenText }: VoiceListenerOptions): Promise<() => void> {
+export async function startVoiceListener({ onCommand, getSpokenText, onFrame }: VoiceListenerOptions): Promise<() => void> {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前环境不支持麦克风");
   const spotter = await loadSpotter();
   let media: MediaStream;
@@ -398,6 +406,8 @@ export async function startVoiceListener({ onCommand, getSpokenText }: VoiceList
 
   processor.onaudioprocess = (event) => {
     const samples = downsample(new Float32Array(event.inputBuffer.getChannelData(0)), audioCtx.sampleRate);
+    const hits: VoiceHit[] = [];
+    const spoken = getSpokenText?.() ?? "";
     stream.acceptWaveform(SAMPLE_RATE, samples);
     while (spotter.isReady(stream)) {
       spotter.decode(stream);
@@ -406,11 +416,14 @@ export async function startVoiceListener({ onCommand, getSpokenText }: VoiceList
       spotter.reset(stream);
       const command = COMMAND_BY_LABEL.get(label);
       const now = Date.now();
-      if (!command || now - lastHit < COOLDOWN_MS) continue;
-      if (getSpokenText?.().includes(label)) continue;
+      const reason = !command ? "ignored" : now - lastHit < COOLDOWN_MS ? "cooldown"
+        : spoken.includes(label) ? "speech" : "trigger";
+      hits.push({ command: command ?? null, heard: label, reason });
+      if (!command || reason !== "trigger") continue;
       lastHit = now;
       onCommand(command, label);
     }
+    onFrame?.(samples, hits, Boolean(spoken));
   };
   source.connect(processor);
   processor.connect(mute);

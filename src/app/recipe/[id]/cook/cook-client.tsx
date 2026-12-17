@@ -103,6 +103,7 @@ export function CookClient({ recipe }: CookClientProps) {
   const [mounted, setMounted] = useState(false);
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [ttsSettings, setTtsSettings] = useState<TtsSettings>({ rate: 1.12, voiceURI: "" });
+  const [voiceBusy, setVoiceBusy] = useState(false);
   const [ttsSettingsOpen, setTtsSettingsOpen] = useState(false);
   const [ttsError, setTtsError] = useState("");
   // 语音指令「再读一遍」时递增，触发重新朗读
@@ -627,7 +628,7 @@ export function CookClient({ recipe }: CookClientProps) {
               </div>
 
               {/* 语音指令 */}
-              <VoiceControlButton variant="desktop" onCommand={handleVoiceCommand} getSpokenText={getSpokenText} />
+              <VoiceControlButton variant="desktop" otherMicBusy={voiceBusy} onListeningChange={setVoiceBusy} onCommand={handleVoiceCommand} getSpokenText={getSpokenText} />
 
               {/* 菜谱 Agent */}
               <RecipeAgent
@@ -1056,7 +1057,7 @@ export function CookClient({ recipe }: CookClientProps) {
                   currentStepIndex={currentStep}
                   triggerVariant="cook-mobile"
                 />
-                <VoiceControlButton variant="mobile" onCommand={handleVoiceCommand} getSpokenText={getSpokenText} />
+                <VoiceControlButton variant="mobile" otherMicBusy={voiceBusy} onListeningChange={setVoiceBusy} onCommand={handleVoiceCommand} getSpokenText={getSpokenText} />
                 <button
                   onClick={() => setTtsEnabled(!ttsEnabled)}
                   className={cn(
@@ -1564,6 +1565,7 @@ export function CookClient({ recipe }: CookClientProps) {
       )}
       <TtsSettingsPanel
         open={ttsSettingsOpen}
+        voiceBusy={voiceBusy}
         onClose={() => setTtsSettingsOpen(false)}
         settings={ttsSettings}
         onChange={setTtsSettings}

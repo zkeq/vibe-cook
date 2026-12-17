@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { Loader2, Mic, MicOff } from "lucide-react";
+import { VoiceTrialPanel, type TrialHandle } from "./voice-trial-panel";
 import { cn } from "@/lib/utils";
 import {
   VOICE_COMMAND_LABELS,
@@ -19,6 +20,8 @@ type Status = "idle" | "downloading" | "loading" | "listening";
 interface Props {
   variant: "desktop" | "mobile";
   onCommand: (command: VoiceCommand) => void;
+  onListeningChange: (value: boolean) => void;
+  otherMicBusy: boolean;
   getSpokenText: () => string;
 }
 
@@ -43,10 +46,12 @@ function ProgressRing({ ratio, size }: { ratio: number; size: number }) {
   );
 }
 
-export function VoiceControlButton({ variant, onCommand, getSpokenText }: Props) {
+export function VoiceControlButton({ variant, onCommand, getSpokenText, onListeningChange, otherMicBusy }: Props) {
   const [status, setStatus] = useState<Status>("idle");
   const [progress, setProgress] = useState(0);
   const [toast, setToast] = useState<{ id: number; text: string; error?: boolean } | null>(null);
+  const mounted = useRef(false);
+  const trial = useRef<TrialHandle>(null);
   const stopRef = useRef<(() => void) | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   // 回调可能每次渲染都变，监听器里始终读最新的
@@ -69,24 +74,28 @@ export function VoiceControlButton({ variant, onCommand, getSpokenText }: Props)
     toastTimer.current = setTimeout(() => setToast(null), error ? 3200 : 1400);
   };
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       stopRef.current?.();
       clearTimeout(toastTimer.current);
       clearTimeout(hintsTimer.current);
-    },
-    []
-  );
+    };
+  }, []);
 
   const start = async () => {
+    onListeningChange(true);
     try {
       if (!(await isVoiceModelReady())) {
         setStatus("downloading");
         setProgress(0);
         await downloadVoiceModel(setProgress);
       }
+      if (!mounted.current) return;
       setStatus("loading");
-      stopRef.current = await startVoiceListener({
+      const stop = await startVoiceListener({
+        onFrame: (samples, hits, speaking) => trial.current?.push(samples, hits, speaking),
         onCommand: (command, heard) => {
           closeHints();
           showToast(`「${heard}」→ ${VOICE_COMMAND_LABELS[command]}`);
@@ -94,11 +103,15 @@ export function VoiceControlButton({ variant, onCommand, getSpokenText }: Props)
         },
         getSpokenText: () => handlers.current.getSpokenText(),
       });
+      if (!mounted.current) { stop(); return; }
+      stopRef.current = stop;
       setStatus("listening");
       setHintsOpen(true);
       clearTimeout(hintsTimer.current);
       hintsTimer.current = setTimeout(() => setHintsOpen(false), 10000);
     } catch (error) {
+      if (!mounted.current) return;
+      onListeningChange(false);
       setStatus("idle");
       showToast(error instanceof Error ? error.message : "语音控制开启失败", true);
     }
@@ -109,6 +122,8 @@ export function VoiceControlButton({ variant, onCommand, getSpokenText }: Props)
     if (status === "listening") {
       stopRef.current?.();
       stopRef.current = null;
+      trial.current?.stop();
+      onListeningChange(false);
       closeHints();
       setStatus("idle");
       showToast("语音控制已关闭");
@@ -144,8 +159,10 @@ export function VoiceControlButton({ variant, onCommand, getSpokenText }: Props)
 
   return (
     <>
+      <VoiceTrialPanel ref={trial} listening={listening} stopListening={toggle} />
       <button
         onClick={toggle}
+        disabled={status === "idle" && otherMicBusy}
         title={title}
         aria-label={title}
         aria-pressed={listening}
@@ -212,6 +229,10 @@ export function VoiceControlButton({ variant, onCommand, getSpokenText }: Props)
                     </div>
                   ))}
                 </dl>
+                <button className="mt-3 text-xs font-bold text-primary underline underline-offset-4" onClick={() => {
+                  closeHints();
+                  trial.current?.open();
+                }}>厨房语音实测 · 采集与回听</button>
               </motion.div>
             )}
           </AnimatePresence>,

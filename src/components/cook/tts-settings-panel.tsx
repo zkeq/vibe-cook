@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "motion/react";
 import { X, Volume2, Mic2, Gauge } from "lucide-react";
+import { VoiceTrialPanel, type TrialHandle } from "./voice-trial-panel";
 import { cn } from "@/lib/utils";
 import { speech, speechErrorMessage, type SpeechVoice } from "@/lib/speech";
 
@@ -35,6 +36,7 @@ export function saveTtsSettings(s: TtsSettings) {
 
 interface Props {
   open: boolean;
+  voiceBusy?: boolean;
   onClose: () => void;
   settings: TtsSettings;
   onChange: (s: TtsSettings) => void;
@@ -49,7 +51,8 @@ const RATE_PRESETS = [
   { label: "快", value: 1.5 },
 ];
 
-export function TtsSettingsPanel({ open, onClose, settings, onChange }: Props) {
+export function TtsSettingsPanel({ open, onClose, settings, onChange, voiceBusy }: Props) {
+  const trial = useRef<TrialHandle>(null);
   const [voices, setVoices] = useState<SpeechVoice[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -174,6 +177,12 @@ export function TtsSettingsPanel({ open, onClose, settings, onChange }: Props) {
 
               <button onClick={() => preview(settings)} className="w-full rounded-xl border border-border py-2.5 text-xs font-bold text-primary">试听朗读</button>
               {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
+
+              <VoiceTrialPanel ref={trial} listening={false} stopListening={() => {}} />
+              <button disabled={voiceBusy} onClick={() => { void speech.stop(); trial.current?.open(); }}
+                className="w-full rounded-xl border border-border py-2.5 text-xs font-bold text-primary disabled:text-muted-foreground">
+                {voiceBusy ? "关闭麦克风后可回听实测样本" : "厨房语音实测 · 回听与标注"}
+              </button>
 
               {/* 音色 */}
               {voices.length > 0 && (

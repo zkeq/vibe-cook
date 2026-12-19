@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { keywordConfig, VOICE_PHRASES } from "../../src/lib/voice-commands.ts";
+import { keywordConfig, createVoiceDecoder } from "../../src/lib/voice-commands.ts";
 
 if (!process.argv[2]) throw new Error("请指定含 manifest.json 的实测导出目录");
 const folder = resolve(process.argv[2]);
@@ -24,7 +24,6 @@ const wasm = await new Promise((ready, reject) => {
 });
 const kws = createKws(wasm, keywordConfig());
 if (!kws.handle) throw new Error("无法加载语音模型");
-const dictionary = new Map(Object.entries(VOICE_PHRASES).flatMap(([key, list]) => list.map(word => [word, key])));
 
 function replay(file) {
   if (!/^[0-9a-f-]+\.wav$/.test(file)) throw new Error("无效的样本文件名");
@@ -34,19 +33,11 @@ function replay(file) {
   const length = (wav.length - 44) / 2;
   const input = new Float32Array(length + 16000);
   for (let i = 0; i < length; i++) input[i] = wav.readInt16LE(44 + i * 2) / 32768;
-  const stream = kws.createStream();
+  const decoder = createVoiceDecoder(kws);
   try {
-    stream.acceptWaveform(16000, input);
-    while (kws.isReady(stream)) {
-      kws.decode(stream);
-      const { keyword } = kws.getResult(stream);
-      if (!keyword) continue;
-      if (dictionary.has(keyword)) return dictionary.get(keyword);
-      kws.reset(stream);
-    }
-    return "noise";
+    return decoder.push(input).find(hit => hit.reason === "trigger")?.command ?? "noise";
   } finally {
-    stream.free();
+    decoder.free();
   }
 }
 
@@ -69,4 +60,4 @@ try {
   kws.free();
 }
 console.table(Object.fromEntries(groups));
-console.log("现场统计含冷却与朗读过滤。复测只评估每段音频独立解码的第一个关键词动作。");
+console.log("现场统计含冷却与朗读过滤。复测使用客户端解码和过滤逻辑，每段独立统计首个动作，无法还原跨段冷却和现场朗读。");

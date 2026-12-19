@@ -126,7 +126,7 @@ export class VoiceSegmenter {
     if (frames.length < 5) return;
     this.submit({
       id: crypto.randomUUID(), session: this.session, sequence: ++this.sequence,
-      capturedAt: Date.now() - frames.length * 20, source, model: "kws-v1-0.1.13",
+      capturedAt: Date.now() - frames.length * 20, source, model: "kws-v1-rev2",
       speaking: frames.some(f => f.speaking),
       hits: frames.flatMap((f, i) => f.hits.map(hit => ({ ...hit, offsetMs: i * 20 }))).slice(0, 20),
     }, encodePCM(frames.map(f => f.samples)));

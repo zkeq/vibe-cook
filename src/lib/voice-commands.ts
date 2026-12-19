@@ -56,9 +56,9 @@ const KEYWORDS: Record<VoiceCommand, string[]> = {
     "w ǎng h òu f ān @往后翻",
   ],
   prev: [
-    "sh àng y ī b ù @上一步",
-    "sh àng y í b ù @上一步",
-    "sh àng y ì b ù @上一步",
+    "sh àng y ī b ù :1.3 #0.17 @上一步",
+    "sh àng y í b ù :1.3 #0.17 @上一步",
+    "sh àng y ì b ù :1.3 #0.17 @上一步",
     "sh àng y ī y è @上一页",
     "sh àng y í y è @上一页",
     "sh àng y ì y è @上一页",
@@ -144,17 +144,19 @@ const KEYWORDS: Record<VoiceCommand, string[]> = {
     "d ú y ī x ià @读一下",
     "d ú y í x ià @读一下",
     "d ú y ì x ià @读一下",
-    "n iàn y ī x ià @念一下",
-    "n iàn y í x ià @念一下",
-    "n iàn y ì x ià @念一下",
+    "n iàn y ī x ià #0.33 @念一下",
+    "n iàn y í x ià #0.33 @念一下",
+    "n iàn y ì x ià #0.33 @念一下",
   ],
   ingredients: [
     "p èi l iào b iǎo :1.5 #0.17 @配料表",
-    "p èi l iào #0.30 @配料",
+    "p èi l iào :1.7 #0.17 @配料",
     "k àn p èi l iào @看配料",
     "k àn k àn p èi l iào @看看配料",
     "d ǎ k āi p èi l iào b iǎo @打开配料表",
     "p èi l iào q īng d ān @配料清单",
+    // 麦克风降噪有时会削弱「配」字的送气音。
+    "b èi l iào :1.7 #0.17 @备料",
     "y òng l iào #0.30 @用料",
     "y òng l iào b iǎo @用料表",
     "sh í c ái q īng d ān @食材清单",
@@ -377,6 +379,86 @@ function downsample(input: Float32Array, fromRate: number): Float32Array {
   return output;
 }
 
+// Sherpa 的 reset 只重置关键词搜索。长时间连续监听时，上一句和锅铲声仍会
+// 影响编码器。停顿后换一条新流，带上起音之前的 160ms，保留 sh / x / p。
+const FRAME_MS = 10;
+const FRAME = SAMPLE_RATE * FRAME_MS / 1000;
+const PRE_ROLL = 160 / FRAME_MS;
+const PAUSE = 520 / FRAME_MS;
+const ACTIVE_ENERGY = FRAME * 0.006 ** 2;
+
+export function createVoiceDecoder(spotter: Kws) {
+  let stream = spotter.createStream();
+  const history = new Float32Array(PRE_ROLL * FRAME);
+  const frame = new Float32Array(FRAME);
+  let filled = 0;
+  let cursor = 0;
+  let quiet = PAUSE;
+  let elapsed = 0;
+  let lastHit = -Infinity;
+  const voiced = new Uint8Array(1000 / FRAME_MS);
+  let voiceFrames = 0;
+
+  function processFrame(spoken: string, hits: VoiceHit[]) {
+    let energy = 0;
+    let crossings = 0;
+    for (let i = 0; i < FRAME; i++) {
+      energy += frame[i] * frame[i];
+      if (i && frame[i] * frame[i - 1] < 0) crossings++;
+    }
+    const active = energy > ACTIVE_ENERGY;
+    if (active && quiet >= PAUSE) {
+      stream.free();
+      stream = spotter.createStream();
+      stream.acceptWaveform(SAMPLE_RATE, history.subarray(cursor));
+      if (cursor) stream.acceptWaveform(SAMPLE_RATE, history.subarray(0, cursor));
+    }
+    quiet = active ? 0 : quiet + 1;
+    history.set(frame, cursor);
+    cursor = (cursor + FRAME) % history.length;
+
+    // 金属连续刮擦也会命中「继续」。仅对容易误触的短词检查最近一秒
+    // 是否包含至少 60ms 过零率较低的有声帧，不用绝对音量筛掉整句。
+    const index = elapsed % voiced.length;
+    voiceFrames -= voiced[index];
+    voiced[index] = Number(active && crossings < FRAME * 0.2);
+    voiceFrames += voiced[index];
+    elapsed++;
+    stream.acceptWaveform(SAMPLE_RATE, frame);
+    while (spotter.isReady(stream)) {
+      spotter.decode(stream);
+      const label = spotter.getResult(stream).keyword;
+      if (!label) continue;
+      spotter.reset(stream);
+      const command = COMMAND_BY_LABEL.get(label);
+      const noise = (label === "继续" || label === "等一下") && voiceFrames * FRAME_MS < 60;
+      const echo = label === "备料" || label === "配料" ? /[配备]料/.test(spoken) : spoken.includes(label);
+      const reason = !command || noise ? "ignored" : (elapsed - lastHit) * FRAME_MS < COOLDOWN_MS ? "cooldown"
+        : echo ? "speech" : "trigger";
+      hits.push({ command: command ?? null, heard: label, reason });
+      if (reason === "trigger") lastHit = elapsed;
+    }
+  }
+
+  return {
+    push(samples: Float32Array, spoken = "") {
+      const hits: VoiceHit[] = [];
+      for (let i = 0; i < samples.length;) {
+        const n = Math.min(FRAME - filled, samples.length - i);
+        frame.set(samples.subarray(i, i + n), filled);
+        i += n;
+        filled += n;
+        if (filled === FRAME) {
+          processFrame(spoken, hits);
+          filled = 0;
+        }
+      }
+      return hits;
+    },
+    free() { stream.free(); },
+  };
+}
+
 export interface VoiceListenerOptions {
   onFrame?: (samples: Float32Array, hits: VoiceHit[], speaking: boolean) => void;
   onCommand: (command: VoiceCommand, heard: string) => void;
@@ -401,27 +483,14 @@ export async function startVoiceListener({ onCommand, getSpokenText, onFrame }: 
   const processor = audioCtx.createScriptProcessor(4096, 1, 1);
   const mute = audioCtx.createGain();
   mute.gain.value = 0;
-  const stream = spotter.createStream();
-  let lastHit = 0;
+  const decoder = createVoiceDecoder(spotter);
 
   processor.onaudioprocess = (event) => {
     const samples = downsample(new Float32Array(event.inputBuffer.getChannelData(0)), audioCtx.sampleRate);
-    const hits: VoiceHit[] = [];
     const spoken = getSpokenText?.() ?? "";
-    stream.acceptWaveform(SAMPLE_RATE, samples);
-    while (spotter.isReady(stream)) {
-      spotter.decode(stream);
-      const label = spotter.getResult(stream).keyword;
-      if (!label) continue;
-      spotter.reset(stream);
-      const command = COMMAND_BY_LABEL.get(label);
-      const now = Date.now();
-      const reason = !command ? "ignored" : now - lastHit < COOLDOWN_MS ? "cooldown"
-        : spoken.includes(label) ? "speech" : "trigger";
-      hits.push({ command: command ?? null, heard: label, reason });
-      if (!command || reason !== "trigger") continue;
-      lastHit = now;
-      onCommand(command, label);
+    const hits = decoder.push(samples, spoken);
+    for (const hit of hits) {
+      if (hit.command && hit.reason === "trigger") onCommand(hit.command, hit.heard);
     }
     onFrame?.(samples, hits, Boolean(spoken));
   };
@@ -437,6 +506,6 @@ export async function startVoiceListener({ onCommand, getSpokenText, onFrame }: 
     mute.disconnect();
     media.getTracks().forEach((track) => track.stop());
     void audioCtx.close();
-    stream.free();
+    decoder.free();
   };
 }
